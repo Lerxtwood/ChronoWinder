@@ -25,7 +25,7 @@
 #define DEFERRED_RESTART_DELAY_MS 2500
 #define CENTER_RETURN_RPM 20
 #define MDNS_HOSTNAME "chrono-winder"
-#define FIRMWARE_VERSION "v1.14"
+#define FIRMWARE_VERSION "v1.15"
 #define RELEASE_MANIFEST_URL "https://github.com/Lerxtwood/ChronoWinder/releases/latest/download/manifest.json"
 
 void processTouch();
@@ -101,12 +101,10 @@ const int TOTAL_RUN_TIMES_STEPPER = 3;
 const byte Fullstep = 4;
 const byte Halfstep = 8;
 const short fullResolution = 2038;
-const float StepDegreeHalf = 11.32;
 const float StepDegreeFull = 5.82;
 bool firstMove = true;
 int runTimes = 0;
-const float StepsPerOutputRotation = 360.0 * StepDegreeHalf;
-const uint16_t DefaultStepsPerOutputRotation = lround(StepsPerOutputRotation);
+constexpr uint16_t DefaultStepsPerOutputRotation = 4098;
 
 long long touchStart = 0;
 unsigned long startupLogUntil = 0;
@@ -124,7 +122,6 @@ unsigned long restartAt = 0;
 int calibrationDirection = 1;
 int lastCalibrationDirection = 1;
 uint8_t selectedProfileSlot = 0;
-bool nextBothBurstCcw = false;
 
 enum OperationState {
   STANDBY = 0,
@@ -133,7 +130,8 @@ enum OperationState {
   CALIBRATION_STOP = 3,
   OPERATION_START = 4,
   OPERATION = 5,
-  OPERATION_STOP = 6
+  OPERATION_STOP = 6,
+  WEB_CALIBRATION
 };
 
 enum MotorPhase {
@@ -208,6 +206,8 @@ int dailyTurnDate = 0;
 uint16_t completedTurnsToday = 0;
 uint16_t activeBurstTurns = 0;
 long activeBurstStartPosition = 0;
+long bidirectionalLegSteps = 0;
+bool roundHalfStepUp = true;
 unsigned long restUntil = 0;
 bool singleTurnTestMode = false;
 
@@ -220,6 +220,15 @@ TouchButton touch;
 
 // IN1-IN3-IN2-IN4
 AccelStepper motor1(Halfstep, 4, 6, 5, 7);
+
+constexpr int CalibrationTurns = 10;
+constexpr int CalibrationJogSteps[] = {-100, 100, -10, 10, -1, 1};
+bool calibrationTestStarted = false;
+bool calibrationJogging = false;
+unsigned long calibrationLastAction = 0;
+uint32_t calibrationRevision = 0;
+void handleCalibration();
+void cancelCalibration();
 
 float degreeNormal = 180;
 float degreeCalibration = 360;
@@ -295,6 +304,14 @@ void processTouch() {
 }
 
 void processOperating() {
+  if (opState == WEB_CALIBRATION) {
+    if (touchType != NONE || millis() - calibrationLastAction >= 600000UL) {
+      cancelCalibration();
+    } else {
+      motor1.run();
+    }
+    return;
+  }
   if (opState == STANDBY && touchType == LONG) {
     setOperationState(CALIBRATION_ENTRY, "long touch");
   } else if (opState == STANDBY && touchType == SIMPLE) {
@@ -365,6 +382,15 @@ void processOperating() {
           }
         }
       } else if (motor1.distanceToGo() == 0) {
+        if (bidirectionalLegSteps && motorPhase == MOTOR_CW) {
+          motorPhase = MOTOR_CCW;
+          motor1.moveTo(activeBurstStartPosition);
+          Serial.printf("Burst midpoint. Returning counter clockwise to %ld.\n", activeBurstStartPosition);
+          return;
+        }
+        if (bidirectionalLegSteps && (activeBurstTurns % 2) && (config.stepsPerRotation % 2)) {
+          roundHalfStepUp = !roundHalfStepUp;
+        }
         recordCompletedTurns(activeBurstTurns);
         if (singleTurnTestMode) {
           motorPhase = MOTOR_IDLE;
@@ -608,6 +634,8 @@ void setupTime() {
 }
 
 void setupWebServer() {
+  server.on("/calibrate", HTTP_GET, handleCalibration);
+  server.on("/calibrate", HTTP_POST, handleCalibration);
   server.on("/", HTTP_GET, handleRoot);
   server.on("/status", HTTP_GET, handleStatus);
   server.on("/save", HTTP_POST, handleSave);
@@ -668,6 +696,7 @@ void handleRoot() {
   page += F("<label>Steps per full rotation (increase if each turn stops short)<input name=\"stepsRot\" type=\"number\" min=\"3900\" max=\"4300\" value=\"");
   page += String(config.stepsPerRotation);
   page += F("\"></label>");
+  page += F("<a class=\"resourceLink\" href=\"/calibrate\">Calibrate steps per rotation &rarr;</a>");
   page += F("<label>Centering speed<select name=\"calSpd\">");
   page += F("<option value=\"60\"");
   if (config.calibrationSpeed <= 60) {
@@ -692,11 +721,13 @@ void handleRoot() {
     page += F(" checked");
   }
   page += F(">Manual starts count toward daily TPD</label>");
-  page += F("<label class=\"check\"><input type=\"checkbox\" name=\"autoDaily\"");
+  page += F("<label class=\"check\"><input type=\"checkbox\" name=\"autoDaily\" aria-describedby=\"autoDailyHelp\"");
   if (config.autoDailyWinding) {
     page += F(" checked");
   }
   page += F(">Automatic daily winding</label>");
+  page += F("<p class=\"message\" id=\"autoDailyHelp\">Starts winding automatically and rests between bursts until you reach your turns-per-day target. "
+            "The counter resets at midnight Mountain Time once the clock has synced over Wi-Fi. Leave this off to start winding manually.</p>");
   page += F("</section><section class=\"panel\"><h2>Winding</h2>");
   page += F("<a class=\"resourceLink\" href=\"https://watch-winder.store/watch-winding-table/\" target=\"_blank\" rel=\"noopener\">Watch winding table</a>");
   page += F("<label>Rotation direction<select name=\"direction\">");
@@ -805,7 +836,173 @@ void handleStatus() {
   server.send(200, "text/html", page);
 }
 
+void cancelCalibration() {
+  setTouchType(NONE, "calibration canceled");
+  moveToNearestCenter("calibration canceled");
+  setOperationState(OPERATION_STOP, "calibration canceled");
+}
+
+long calibrationTarget() {
+  return (long)CalibrationTurns * config.stepsPerRotation;
+}
+
+long calibrationResult() {
+  return (motor1.currentPosition() + CalibrationTurns / 2) / CalibrationTurns;
+}
+
+bool calibrationJogAllowed(int delta) {
+  // Leave room to approach the mark clockwise even at either calibration limit.
+  long target = motor1.currentPosition() + delta;
+  return !calibrationTestStarted ||
+         (target >= 3900L * CalibrationTurns - 100 && target <= 4300L * CalibrationTurns + 100);
+}
+
+bool calibrationCommand(const String &command) {
+  if (command == "begin" && opState == STANDBY && !restartPending && !firmwareUpdateInProgress) {
+    calibrationTestStarted = false;
+    motorPhase = MOTOR_IDLE;
+    setOperationState(WEB_CALIBRATION, "web alignment");
+    return true;
+  }
+  if (opState != WEB_CALIBRATION) return false;
+  if (command == "cancel") {
+    cancelCalibration();
+    return true;
+  }
+  if (motor1.distanceToGo() != 0) return false;
+
+  if (command == "run" && !calibrationTestStarted) {
+    calibrationTestStarted = true;
+    calibrationJogging = false;
+    motor1.setCurrentPosition(0);
+    motor1.enableOutputs();
+    applyMotorMotion(rpmToStepsPerSecond(config.activeRpm));
+    motor1.moveTo(calibrationTarget());
+    return true;
+  }
+  if (command == "save" && calibrationTestStarted) {
+    long result = calibrationResult();
+    if (result < 3900 || result > 4300) return false;
+    if (!preferences.begin("watchwinder", false)) return false;
+    bool saved = preferences.putUShort("stepsRot", result) == sizeof(uint16_t);
+    preferences.end();
+    if (!saved) return false;
+    config.stepsPerRotation = result;
+    motor1.setCurrentPosition(0);
+    motor1.disableOutputs();
+    setOperationState(STANDBY, "rotation calibration saved");
+    return true;
+  }
+  for (int delta : CalibrationJogSteps) {
+    if (command != String(delta)) continue;
+    if (!calibrationJogAllowed(delta)) return false;
+    calibrationJogging = true;
+    motor1.enableOutputs();
+    applyMotorMotion(config.calibrationSpeed);
+    motor1.moveTo(motor1.currentPosition() + delta);
+    return true;
+  }
+  return false;
+}
+
+void handleCalibration() {
+  server.sendHeader("Cache-Control", "no-store");
+  if (server.method() == HTTP_POST) {
+    String command = server.arg("command");
+    if (server.arg("revision") != String(calibrationRevision) || !calibrationCommand(command)) {
+      server.send(409, "text/html", "Could not apply that change. <a href='/calibrate'>Check calibration</a> and try again.");
+      return;
+    }
+    ++calibrationRevision;
+    calibrationLastAction = millis();
+    server.sendHeader("Location", command == "save" ? "/calibrate?saved=1" : "/calibrate");
+    server.send(303, "text/plain", "See Other");
+    return;
+  }
+  bool active = opState == WEB_CALIBRATION;
+  bool moving = active && motor1.distanceToGo() != 0;
+  if (server.hasArg("progress")) {
+    server.send(200, "text/plain", moving ? String(motor1.currentPosition()) : String("done"));
+    return;
+  }
+  String page = pageStart("Rotation calibration");
+  page += F("<header class='top'><div><a class='eyebrow' href='/'>Chrono-Winder</a><h1>Rotation calibration</h1></div>"
+            "<nav><a href='/'>Settings</a><a href='/status'>Status</a></nav></header>"
+            "<form method='post' action='/calibrate'><input type='hidden' name='revision' value='");
+  page += String(calibrationRevision);
+  page += F("'><section class='panel'>");
+  if (!active) {
+    if (server.hasArg("saved")) page += F("<p class='badge ok'>Calibration saved</p>");
+    page += statusTile("Saved steps per rotation", String(config.stepsPerRotation));
+    page += F("<p>Align the holder, run 10 clockwise turns, then correct any drift. Use a fixed reference mark and count the turns as you go. Calibration does not count toward your daily target.</p>");
+    if (opState == STANDBY && !firmwareUpdateInProgress && !restartPending) {
+      page += F("<button class='primary' name='command' value='begin'>Begin calibration</button>");
+    } else {
+      page += F("<p class='status'>The winder must be in standby. <a class='resourceLink' href='/status'>Check status</a></p>");
+    }
+  } else {
+    bool runningTest = moving && calibrationTestStarted && !calibrationJogging;
+    if (moving) {
+      page += runningTest ? F("<h2>2 / 3 &nbsp; Running 10 turns</h2>") : F("<h2>Adjusting position</h2>");
+      if (runningTest) {
+        page += F("<progress id='travel' aria-label='Test progress' value='0' max='");
+        page += String(calibrationTarget());
+        page += F("'></progress><p id='turns' aria-live='polite'>Turning clockwise…</p>");
+      }
+      page += F("<script>async function poll(){try{const r=await fetch('/calibrate?progress=1');"
+                "if(r.ok){const v=await r.text();if(v==='done'){location.replace('/calibrate');return}"
+                "const bar=document.getElementById('travel');if(bar){bar.value=Number(v);"
+                "document.getElementById('turns').textContent=(10*bar.value/bar.max).toFixed(1)+' of 10 turns'}}}"
+                "catch(e){}setTimeout(poll,700)}setTimeout(poll,250)</script>"
+                "<noscript><a class='resourceLink' href='/calibrate'>Refresh after motion stops</a></noscript>");
+    } else {
+      if (calibrationTestStarted) {
+        page += F("<h2>3 / 3 &nbsp; Correct the drift</h2><p>Align the holder with the same mark at the end of turn 10. Move clockwise if it stopped short, counterclockwise if it went too far.</p><div class='metrics'>");
+        page += statusTile("Saved steps / rotation", String(config.stepsPerRotation));
+        page += statusTile("New steps / rotation", String(calibrationResult()));
+        page += F("</div><p>Total correction over 10 turns &nbsp; <strong>");
+        page += String(motor1.currentPosition() - calibrationTarget());
+        page += F(" steps</strong></p>");
+      } else {
+        page += F("<h2>1 / 3 &nbsp; Align the holder</h2><p>Use the buttons to line up the holder with a fixed mark. This becomes the starting position.</p>");
+      }
+      page += F("<p class='message'>Finish with a clockwise adjustment to take up any play in the gears.</p>"
+                "<div class='actions' style='grid-template-columns:repeat(2,minmax(0,1fr));text-align:center'>"
+                "<strong>Counterclockwise</strong><strong>Clockwise</strong>");
+      for (int delta : CalibrationJogSteps) {
+        page += F("<button name='command' value='");
+        page += String(delta);
+        page += F("'");
+        if (!calibrationJogAllowed(delta)) page += F(" disabled");
+        page += ">" + String(delta > 0 ? "+" : "") + String(delta);
+        page += abs(delta) == 1 ? F(" step</button>") : F(" steps</button>");
+      }
+      page += F("</div>");
+      if (!calibrationTestStarted) {
+        page += F("<button class='primary' name='command' value='run'>Run 10 clockwise turns</button>");
+      } else if (calibrationResult() >= 3900 && calibrationResult() <= 4300) {
+        page += F("<button class='primary' name='command' value='save'>Save ");
+        page += String(calibrationResult());
+        page += F(" steps per rotation</button>");
+      } else {
+        page += F("<p role='alert'>Outside the 3900–4300 range. Check alignment or cancel and repeat the test.</p>");
+      }
+    }
+    page += F("<p class='message'>Automatic winding pauses during calibration. Cancel or wait 10 minutes without adjustments to return to center using the previous setting.</p>"
+              "<p><button name='command' value='cancel'>Cancel and center</button></p>");
+  }
+  page += F("</section></form></main></body></html>");
+  server.send(200, "text/html", page);
+}
+
+bool calibrationBusy() {
+  if (opState != WEB_CALIBRATION) return false;
+  server.send(409, "text/html", "Finish or cancel <a href='/calibrate'>rotation calibration</a> first.");
+  return true;
+}
+
 void handleSave() {
+  if (calibrationBusy()) return;
   String profileAction = server.arg("profileAction");
   if (profileAction == "load" || profileAction.startsWith("load:")) {
     uint8_t slot = profileAction.startsWith("load:")
@@ -867,6 +1064,7 @@ void handleSave() {
 
 void handleAction() {
   String command = server.arg("command");
+  if (command != "center" && calibrationBusy()) return;
 
   if (command == "resetCounter") {
     resetDailyCounter();
@@ -890,6 +1088,7 @@ void handleAction() {
 }
 
 void handleProfile() {
+  if (calibrationBusy()) return;
   uint8_t slot = constrain(server.arg("slot").toInt(), 0, WATCH_PROFILES - 1);
   String action = server.arg("action");
   selectedProfileSlot = slot;
@@ -919,6 +1118,7 @@ void handleProfile() {
 }
 
 void handleRestart() {
+  if (calibrationBusy()) return;
   Serial.println("Restart requested from web page.");
   String page = pageStart("Restarting");
   page += F("<header class=\"top\"><div><a class=\"eyebrow\" href=\"/\">Chrono-Winder</a><h1>Restarting</h1></div><nav><a class=\"active\" href=\"/\">Settings</a><a href=\"/status\">Status</a><a href=\"/update\">Firmware</a></nav></header>");
@@ -968,11 +1168,13 @@ void handleUpdatePage() {
 }
 
 void handlePrepareUpdate() {
+  if (calibrationBusy()) return;
   centerAndStopForFirmwareUpdate("firmware update requested");
   server.send(200, "text/plain", "ready");
 }
 
 void handleRemoteUpdateCheck() {
+  if (calibrationBusy()) return;
   String manifest;
   String error;
   if (!fetchRemoteUpdateManifest(manifest, error)) {
@@ -1008,6 +1210,7 @@ void handleRemoteUpdateCheck() {
 }
 
 void handleRemoteUpdateInstall() {
+  if (calibrationBusy()) return;
   String error;
   String version;
   if (!checkAndInstallRemoteFirmware("remote firmware update requested", error)) {
@@ -1062,6 +1265,7 @@ bool checkAndInstallRemoteFirmware(const char *reason, String &error) {
 }
 
 void handleUpdateFinished() {
+  if (calibrationBusy()) return;
   bool updateOk = !firmwareUploadRejected && !Update.hasError();
   String page = pageStart(updateOk ? "Firmware updated" : "Update failed");
   page += F("<header class=\"top\"><div><a class=\"eyebrow\" href=\"/\">Chrono-Winder</a><h1>Firmware</h1></div><nav><a href=\"/\">Settings</a><a href=\"/status\">Status</a><a class=\"active\" href=\"/update\">Firmware</a></nav></header>");
@@ -1089,6 +1293,7 @@ void handleUpdateFinished() {
 }
 
 void handleFirmwareUpload() {
+  if (opState == WEB_CALIBRATION) return;
   HTTPUpload &upload = server.upload();
 
   if (upload.status == UPLOAD_FILE_START) {
@@ -1547,20 +1752,17 @@ void startConfiguredBurst(uint16_t turns) {
   long steps = (long)turns * config.stepsPerRotation;
   activeBurstTurns = turns;
   activeBurstStartPosition = motor1.currentPosition();
-  bool runCcw = config.direction == DIRECTION_CCW;
+  bidirectionalLegSteps = 0;
   if (config.direction == DIRECTION_BOTH) {
-    runCcw = nextBothBurstCcw;
-    nextBothBurstCcw = !nextBothBurstCcw;
+    // Use identical legs to return to center. Alternate rounding on completed half-step ties.
+    bidirectionalLegSteps = (steps + (roundHalfStepUp ? 1 : 0)) / 2;
+    steps = bidirectionalLegSteps;
   }
-  if (runCcw) {
-    motorPhase = MOTOR_CCW;
-    motor1.moveTo(motor1.currentPosition() - steps);
-  } else {
-    motorPhase = MOTOR_CW;
-    motor1.moveTo(motor1.currentPosition() + steps);
-  }
+  bool runCcw = config.direction == DIRECTION_CCW;
+  motorPhase = runCcw ? MOTOR_CCW : MOTOR_CW;
+  motor1.moveTo(activeBurstStartPosition + (runCcw ? -steps : steps));
   Serial.printf("%s burst started: %u turn(s) at %u RPM. Target %ld. Remaining after burst: %u.\n",
-                runCcw ? "Counter clockwise" : "Clockwise", turns, config.activeRpm, motor1.targetPosition(), remainingTurnsToday() > turns ? remainingTurnsToday() - turns : 0);
+                directionName(), turns, config.activeRpm, motor1.targetPosition(), remainingTurnsToday() > turns ? remainingTurnsToday() - turns : 0);
 }
 
 long directionalCenterPosition() {
@@ -1764,11 +1966,11 @@ String burstProgressText() {
   }
 
   long movedSteps = labs(motor1.currentPosition() - activeBurstStartPosition);
+  if (bidirectionalLegSteps && motorPhase == MOTOR_CCW) {
+    movedSteps = 2 * bidirectionalLegSteps - movedSteps;
+  }
   uint32_t movedTurns = (movedSteps / config.stepsPerRotation) + 1;
   uint16_t currentTurn = movedTurns > activeBurstTurns ? activeBurstTurns : movedTurns;
-  if (motor1.distanceToGo() == 0) {
-    currentTurn = activeBurstTurns;
-  }
   return String(currentTurn) + " of " + String(activeBurstTurns);
 }
 
@@ -1791,6 +1993,7 @@ String statusText() {
 }
 
 String nextActionText() {
+  if (opState == WEB_CALIBRATION) return "Rotation calibration in progress. Open Settings to resume.";
   if (opState == OPERATION && motorPhase == MOTOR_REST) {
     unsigned long now = millis();
     unsigned long remainingMs = restUntil > now ? restUntil - now : 0;
@@ -1875,6 +2078,8 @@ const char *operationStateName(OperationState state) {
       return "CALIBRATION";
     case CALIBRATION_STOP:
       return "CALIBRATION_STOP";
+    case WEB_CALIBRATION:
+      return "ROTATION CALIBRATION";
     case OPERATION_START:
       return "OPERATION_START";
     case OPERATION:

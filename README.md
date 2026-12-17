@@ -29,7 +29,7 @@ The configuration page lets you set:
 - Active RPM, default `6`
 - Turns per burst, default `10`
 - Rest minutes between bursts, default `5`
-- Steps per full rotation
+- Steps per full rotation, default `4098`
 - Centering speed for long-touch position 0 calibration
 - Whether the motor is disabled during rest
 - Whether manual starts count toward the daily TPD limit
@@ -44,13 +44,25 @@ The page also includes quick action buttons:
 
 Three watch profile slots can save and restore the winding settings for different watches. Profiles store direction, TPD, RPM, turns per burst, rest minutes, and steps per full rotation. They do not change Wi-Fi settings.
 
-When rotation direction is set to `Both`, each new burst alternates direction after the rest period. This starts with a clockwise burst, then counter clockwise, then repeats.
+With `Both` selected, each burst runs half its turns clockwise and half counterclockwise, then rests. A 5-turn burst runs 2.5 turns each way and counts as 5 turns toward the daily target. The same split applies to a shorter final burst and to the one-turn test. If a half-turn falls between motor steps, the winder rounds both directions equally and alternates rounding up and down across completed odd bursts to keep the watch centered.
 
 After saving settings, the ESP32-C3 restarts automatically so Wi-Fi and winding behavior are applied. The serial log prints the config page IP address after connection.
 
 Automatic daily winding uses local Mountain time and requires Wi-Fi so the ESP32-C3 can sync time with NTP. When enabled, the winder runs in slow bursts until the daily TPD target is reached. On the next local day, the daily counter resets and automatic winding can start again.
 
 Touch-started manual runs use the same burst/rest behavior as automatic runs. By default they also use the daily TPD counter, but that can be changed on the configuration page. Touch again to stop a manual run. Once the configured TPD target has been completed for the local day, automatic starts wait until the next daily reset.
+
+## Calibrating steps per rotation
+
+With the winder in standby, open **Settings → Calibrate steps per rotation**. Save any other settings first. The wizard uses the saved calibration and active RPM.
+
+1. Select **Begin calibration**. Align the holder with a fixed mark using the 100, 10, or 1 step buttons. Finish with a clockwise movement to take up gear play.
+2. Select **Run 10 clockwise turns**. Watch the holder and count the rotations. The progress bar tracks commanded steps, so use the physical mark to judge the actual tenth turn.
+3. Correct any drift using the same buttons. If you overshoot, back up slightly and approach the mark clockwise again. Compare the saved and proposed steps per rotation before selecting **Save**.
+
+The wizard divides the total motor steps, including the signed correction, by ten and rounds to the nearest whole step. For example, adding 30 steps to a test at 4098 gives 4101. Saving updates the active calibration and sets the aligned position as center. Saved profiles keep their own values.
+
+Calibration pauses automatic winding and does not count toward the daily target. Reopen the wizard to resume. Cancel, touch the sensor, or leave it idle for 10 minutes to return to the nearest center using the previous calibration.
 
 ## Firmware Updates
 
